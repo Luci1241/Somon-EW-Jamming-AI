@@ -203,7 +203,8 @@ if _G.EWJam and _G.EWJam.eventHandler then
 end
 
 EWJam = {}
-EWJam.version = "3.7"
+EWJam.version = "3.7.1-retribution"
+_G.JammedLaunchers = _G.JammedLaunchers or {}
 
 -- ============ SETTINGS ============
 EWJam.settings = {
@@ -294,7 +295,7 @@ EWJam.settings = {
     -- beats trickling them in. Set to 0 to disable saturation.
     maldCounterSaturation = 0.08,
 
-    maldCounterEnabled = true,
+    maldCounterEnabled = false,
     maldCounterLadder  = {
         { nm = 10, chance = 0.05 },
         { nm =  8, chance = 0.10 },
@@ -332,7 +333,7 @@ EWJam.settings = {
     checkInterval        = 5,    -- offensive loop (s)
     fastInterval         = 0.5,  -- defensive + point-defence loop (s)
     jammerRescanInterval = 10,   -- how often the jammer list is rescanned, in seconds
-    samRescanInterval    = 5,    -- how often the SAM cache is refreshed.
+    samRescanInterval    = 60,   -- how often the SAM cache is refreshed (S_EVENT_DEAD prunes live).
                                  -- 5 = every offensive tick (never stale).
                                  -- Raising it to 10 in a large mission halves
                                  -- the scanning cost but newly spawned SAMs
@@ -341,7 +342,7 @@ EWJam.settings = {
     -- --- ENEMY RADIO JAMMER (source of ECCM + GPS jamming) ---
     -- DETECTION: ONLY units whose group name STARTS with this prefix count.
     -- No displayName or typeName matching -- false positives are impossible.
-    enemyJammerEnabled  = true,
+    enemyJammerEnabled  = false,
     enemyJammerPrefix   = "EWGPS_",
 
     -- ECCM range and step model (deliberately simple and verifiable):
@@ -365,7 +366,7 @@ EWJam.settings = {
     enemyJammerMinPower = 0.02,
 
     -- --- GPS GUIDED MUNITION DEVIATION ---
-    gpsJamEnabled       = true,
+    gpsJamEnabled       = false,
     gpsJamRadius        = 37040,  -- m (20 nm) - fixed, not altitude dependent
     gpsMaxOffset        = 200,    -- m, deviation at the jammer (power = 1)
     gpsMinOffset        = 100,    -- m, deviation at the edge of the bubble (power ~ 0)
@@ -387,14 +388,24 @@ EWJam.settings = {
     ecmWarnPlayer       = true,  -- show effectiveness messages to the player
     ecmWarnStep         = 10,    -- new message every time degradation rises by 10%
     ecmNotifyInterval   = 2,     -- s, player notification loop (kept short for responsiveness)
-    ecmStatusHud        = true,  -- periodic "EW STATUS" line (leave on while testing)
+    ecmStatusHud        = false, -- periodic "EW STATUS" line
     ecmStatusInterval   = 15,    -- sn
-    jammerStartupReport = true,  -- list detected radio jammers on load
+    jammerStartupReport = false, -- list detected radio jammers on load
+
+    -- --- POWER MULTIPLIERS (Retribution plugin.json hooks) ---
+    offensivePowerMultiplier = 1.0,
+    defensivePowerMultiplier = 1.0,
+    missileJamScale          = 1.0,
+
+    -- --- OFFENSIVE MUNITION OVERRIDES ---
+    offensiveMunitionPatterns = { "mako_a2g" },
 
     -- --- MISC ---
-    useSkynetIntegration = false, -- true: never touch ROE (let Skynet manage it)
-    debugToScreen        = true,  -- on-screen messages
+    pointDefenseEnabled  = false, -- disabled by default to avoid clashing with Skynet/physical C-RAM
+    useSkynetIntegration = false, -- true: Skynet Safe Mode (skip ROE & JammedLaunchers writes)
+    debugToScreen        = false, -- on-screen messages
     debugToLog           = true,  -- env.info to dcs.log
+    debugShotLog         = false, -- log every S_EVENT_SHOT weapon identity
 }
 
 local S = EWJam.settings
@@ -407,11 +418,20 @@ local S = EWJam.settings
 --                 (S-300 multiplier 0.45 -> 0.45 + 0.55*modernComp)
 --   maxTargets  : how many SAM groups it can suppress at once (0 = unlimited)
 EWJam.podProfiles = {
+    ["SPJ"]    = { rangeMult = 0.65, chanceMult = 0.70, eccmResist = 1.25,
+                   modernComp = 0.00, maxTargets = 1 },
     ["ALQ-99"] = { rangeMult = 1.00, chanceMult = 1.00, eccmResist = 1.00,
                    modernComp = 0.00, maxTargets = 2 },
     ["NGJ"]    = { rangeMult = 1.30, chanceMult = 1.25, eccmResist = 0.60,
                    modernComp = 0.40, maxTargets = 5 },
 }
+
+local POD_TIER = { ["SPJ"] = 1, ["ALQ-99"] = 2, ["NGJ"] = 3 }
+local function higherPod(a, b)
+    if not a then return b end
+    if not b then return a end
+    return ((POD_TIER[b] or 0) > (POD_TIER[a] or 0)) and b or a
+end
 
 local function podProfile(pod)
     return EWJam.podProfiles[pod or ""] or EWJam.podProfiles[S.defaultPod]
@@ -501,31 +521,142 @@ local function hasLOS(fromUnit, toUnit)
 end
 
 -- ============ SAM RECOGNITION / DIFFICULTY ============
--- match strings are real getTypeName() output (plain text, case-insensitive)
+-- match strings are real getTypeName() output (plain text, case-insensitive).
+-- Ordered most-specific BEFORE generic substrings.
 EWJam.samDifficulty = {
-    { match = "SNR_75V",        multiplier = 1.4  },  -- SA-2 radar
-    { match = "S_75M_Volhov",   multiplier = 1.4  },  -- SA-2 LN
-    { match = "s-125",          multiplier = 1.35 },  -- SA-3 (tr/ln/sr hepsi)
-    { match = "RPC_5N62V",      multiplier = 1.2  },  -- SA-5
-    { match = "RLS_19J6",       multiplier = 1.2  },
-    { match = "S-200_Launcher", multiplier = 1.2  },
-    { match = "Kub",            multiplier = 1.1  },  -- SA-6
-    { match = "Osa 9A33",       multiplier = 1.2  },  -- SA-8
-    { match = "Strela-1 9P31",  multiplier = 1.3  },  -- SA-9
-    { match = "Strela-10M3",    multiplier = 1.2  },  -- SA-13
-    { match = "SA-11 Buk",      multiplier = 0.8  },
-    { match = "Tor 9A331",      multiplier = 0.85 },  -- SA-15
-    { match = "TorM2",          multiplier = 0.8  },
-    { match = "2S6 Tunguska",   multiplier = 0.9  },  -- SA-19
-    { match = "Pantsir",        multiplier = 0.75 },  -- SA-22 (chap_pantsirs1 vb. hepsini yakalar)
-    { match = "SA-22",          multiplier = 0.75 },
-    { match = "S-300PS",        multiplier = 0.45 },  -- SA-10
-    { match = "S-300",          multiplier = 0.45 },
-    { match = "S-400",          multiplier = 0.35 },
-    { match = "Patriot",        multiplier = 0.4  },
-    { match = "Hawk",           multiplier = 1.0  },
-    { match = "SA-20",          multiplier = 0.4  },
-    { match = "SA-21",          multiplier = 0.35 },
+    -- Ultra-modern LORAD / BMD (0.30 - 0.45)
+    { match = "CH_THAAD",             multiplier = 0.30 },
+    { match = "S-400",                multiplier = 0.35 },
+    { match = "SA-21",                multiplier = 0.35 },
+    { match = "S-300V4",              multiplier = 0.35 },
+    { match = "SA-23",                multiplier = 0.35 },
+    { match = "CH_MIM104_LTAMDS",     multiplier = 0.35 },
+    { match = "CH_MIM104_ANMPQ65A",   multiplier = 0.38 },
+    { match = "CH_MIM104_ANMPQ65",    multiplier = 0.40 },
+    { match = "CH_MIM104_ANMPQ53",    multiplier = 0.45 },
+    { match = "CH_MIM104",            multiplier = 0.40 },
+    { match = "SAMPT",                multiplier = 0.40 },
+    { match = "S-300VM",              multiplier = 0.40 },
+    { match = "S-300PMU2",            multiplier = 0.40 },
+    { match = "SA-20B",               multiplier = 0.40 },
+    { match = "LvS-103",              multiplier = 0.40 },
+    { match = "Patriot",              multiplier = 0.40 },
+    { match = "S-300PMU1",            multiplier = 0.42 },
+    { match = "SA-20",                multiplier = 0.42 },
+    { match = "CH_S350",              multiplier = 0.45 },
+    { match = "CH_HQ22",              multiplier = 0.45 },
+    { match = "S-300PS",              multiplier = 0.45 },
+    { match = "S-300V",               multiplier = 0.45 },
+    { match = "S-300",                multiplier = 0.45 },
+
+    -- Naval SAMs & Warships (0.38 - 0.85)
+    { match = "CH_Arleigh_Burke_III", multiplier = 0.38 },
+    { match = "Type055",              multiplier = 0.40 },
+    { match = "CH_Arleigh_Burke",     multiplier = 0.42 },
+    { match = "CH_Ticonderoga",       multiplier = 0.42 },
+    { match = "Type45",               multiplier = 0.42 },
+    { match = "CH_F124",              multiplier = 0.42 },
+    { match = "USS_Arleigh_Burke",    multiplier = 0.45 },
+    { match = "TICONDEROG",           multiplier = 0.45 },
+    { match = "Type052D",             multiplier = 0.45 },
+    { match = "CH_Type26",            multiplier = 0.45 },
+    { match = "CH_Constellation",     multiplier = 0.45 },
+    { match = "CH_Admiral_Gorshkov",  multiplier = 0.45 },
+    { match = "Type_052C",            multiplier = 0.50 },
+    { match = "CH_Type054B",          multiplier = 0.50 },
+    { match = "CH_Gremyashchiy",      multiplier = 0.50 },
+    { match = "PIOTR",                multiplier = 0.50 },
+    { match = "Type_054A",            multiplier = 0.55 },
+    { match = "CH_Grigorovich",       multiplier = 0.55 },
+    { match = "CH_Steregushchiy",     multiplier = 0.55 },
+    { match = "MOSCOW",               multiplier = 0.55 },
+    { match = "CVN_7",                multiplier = 0.55 },
+    { match = "Type_052B",            multiplier = 0.60 },
+    { match = "CH_Karakurt",          multiplier = 0.60 },
+    { match = "KUZNECOW",             multiplier = 0.60 },
+    { match = "CV_1143_5",            multiplier = 0.60 },
+    { match = "Stennis",              multiplier = 0.60 },
+    { match = "CH_Type056A",          multiplier = 0.65 },
+    { match = "NEUSTRASH",            multiplier = 0.65 },
+    { match = "VINSON",               multiplier = 0.65 },
+    { match = "REZKY",                multiplier = 0.75 },
+    { match = "PERRY",                multiplier = 0.75 },
+    { match = "LHA_Tarawa",           multiplier = 0.75 },
+    { match = "ALBATROS",             multiplier = 0.80 },
+    { match = "CH_Type022",           multiplier = 0.85 },
+    { match = "MOLNIYA",              multiplier = 0.85 },
+    { match = "Forrestal",            multiplier = 0.85 },
+
+    -- Modern MERAD (0.50 - 0.80)
+    { match = "CHAP_IRISTSLM",        multiplier = 0.50 },
+    { match = "CH_SkySabre",          multiplier = 0.50 },
+    { match = "CH_NASAMS3",           multiplier = 0.55 },
+    { match = "CH_BukM3",             multiplier = 0.55 },
+    { match = "NASAMS",               multiplier = 0.60 },
+    { match = "SA-17",                multiplier = 0.65 },
+    { match = "9A310M1-2",            multiplier = 0.65 },
+    { match = "UndE23",               multiplier = 0.65 },
+    { match = "RBS-98",               multiplier = 0.70 },
+    { match = "SA-11 Buk",            multiplier = 0.80 },
+
+    -- SHORAD & C-RAM (0.65 - 1.20)
+    { match = "Pantsir_SM",           multiplier = 0.65 },
+    { match = "CH_PantsirS2",         multiplier = 0.70 },
+    { match = "HQ17A",                multiplier = 0.70 },
+    { match = "CH_Skynex",            multiplier = 0.70 },
+    { match = "CH_Skyshield",         multiplier = 0.70 },
+    { match = "CH_BoxerSkyranger",    multiplier = 0.70 },
+    { match = "CHAP_PantsirS1",       multiplier = 0.75 },
+    { match = "Pantsir",              multiplier = 0.75 },
+    { match = "SA-22",                multiplier = 0.75 },
+    { match = "CH_TorM2K",            multiplier = 0.75 },
+    { match = "CHAP_TorM2",           multiplier = 0.75 },
+    { match = "TorM2",                multiplier = 0.75 },
+    { match = "CH_Centurion_C_RAM",   multiplier = 0.75 },
+    { match = "HEMTT_C-RAM",          multiplier = 0.75 },
+    { match = "CH_LD3000",            multiplier = 0.75 },
+    { match = "PGL_625",              multiplier = 0.75 },
+    { match = "CH_FlaRakRad",         multiplier = 0.80 },
+    { match = "Tor 9A331",            multiplier = 0.85 },
+    { match = "CH_PGZ09",             multiplier = 0.85 },
+    { match = "RBS-90",               multiplier = 0.85 },
+    { match = "2S6 Tunguska",         multiplier = 0.90 },
+    { match = "HQ-7",                 multiplier = 0.90 },
+    { match = "CH_PGZ95",             multiplier = 0.90 },
+    { match = "Roland",               multiplier = 0.95 },
+    { match = "Gepard",               multiplier = 0.95 },
+    { match = "RBS-70",               multiplier = 0.95 },
+    { match = "rapier",               multiplier = 1.05 },
+    { match = "CH_ZSU234",            multiplier = 1.15 },
+    { match = "ZSU-23-4",             multiplier = 1.15 },
+    { match = "Vulcan",               multiplier = 1.20 },
+
+    -- EWRs (0.55 - 1.15)
+    { match = "Nebo-SVU",             multiplier = 0.55 },
+    { match = "NEBO-U",               multiplier = 0.65 },
+    { match = "55G6 EWR",             multiplier = 0.85 },
+    { match = "1L13 EWR",             multiplier = 0.95 },
+    { match = "EWR Generic",          multiplier = 1.00 },
+    { match = "Dog Ear",              multiplier = 1.05 },
+    { match = "P-37",                 multiplier = 1.10 },
+    { match = "P14_SR",               multiplier = 1.15 },
+
+    -- Legacy SAMs (1.00 - 1.40)
+    { match = "Hawk",                 multiplier = 1.00 },
+    { match = "Kub",                  multiplier = 1.10 },
+    { match = "Osa 9A33",             multiplier = 1.20 },
+    { match = "RPC_5N62V",            multiplier = 1.20 },
+    { match = "RLS_19J6",             multiplier = 1.20 },
+    { match = "S-200_Launcher",       multiplier = 1.20 },
+    { match = "Strela-10M3",          multiplier = 1.20 },
+    { match = "Strela-1 9P31",        multiplier = 1.30 },
+    { match = "s-125",                multiplier = 1.35 },
+    { match = "5p73",                 multiplier = 1.35 },
+    { match = "HQ_2",                 multiplier = 1.35 },
+    { match = "SNR_75V",              multiplier = 1.40 },
+    { match = "S_75M_Volhov",         multiplier = 1.40 },
+    { match = "FuMG-401",             multiplier = 1.40 },
+    { match = "FuSe-65",              multiplier = 1.40 },
 }
 EWJam.samDifficultyDefault = 1.0
 
@@ -533,12 +664,19 @@ EWJam.samDifficultyDefault = 1.0
 -- Any detected threat not in this list counts as a "full SAM site".
 EWJam.shoradMatches = {
     "Osa 9A33", "Strela-1 9P31", "Strela-10M3", "Tor 9A331", "TorM2",
-    "2S6 Tunguska", "Pantsir", "SA-22", "ZSU-23-4", "ZSU_23",
+    "2S6 Tunguska", "Pantsir", "SA-22", "ZSU-23-4", "ZSU_23", "CH_ZSU234",
     "Gepard", "Roland", "Rapier", "Avenger", "Linebacker", "Chaparral", "HQ-7",
+    "HQ17A", "PGL_625", "CH_PGZ09", "CH_PGZ95", "CH_LD3000",
+    "CH_Centurion_C_RAM", "HEMTT_C-RAM", "CH_BoxerSkyranger", "CH_FlaRakRad",
+    "CH_Skynex", "CH_Skyshield", "Vulcan", "RBS-70", "RBS-90", "RBS-98",
+    "CH_Type022", "IranFAC", "MOLNIYA",
 }
 
 -- Unarmed support units (command post, generator, truck...) are not threats
-EWJam.samExclude = { "54K6", "5N63", "ATZ", "Ural", "KAMAZ", "GAZ-", "generator", " cp" }
+EWJam.samExclude = {
+    "54K6", "5N63", "ATZ", "Ural", "KAMAZ", "GAZ-", "generator",
+    " cp", "_cp", "pcp", "epp", "amg", "ecs", "50k6", "9s510", "55k6", "9s457",
+}
 
 local function isExcludedType(typeName)
     for _, m in ipairs(EWJam.samExclude) do
@@ -575,6 +713,49 @@ local function isSamThreatType(typeName)
     return false
 end
 
+local function unitHasRadarSensor(unit)
+    if not unit or not unit.hasSensors then return false end
+    local radarType = Unit and Unit.SensorType and Unit.SensorType.RADAR
+    local asType = Unit and Unit.SensorType and Unit.SensorType.AS
+    if radarType then
+        local ok, res = pcall(function() return unit:hasSensors(radarType) end)
+        if ok and res == true then return true end
+    end
+    if asType then
+        local ok, res = pcall(function() return unit:hasSensors(asType) end)
+        if ok and res == true then return true end
+    end
+    return false
+end
+
+local function unitHasAttr(unit, attr)
+    if not unit or not unit.hasAttribute then return false end
+    local ok, res = pcall(function() return unit:hasAttribute(attr) end)
+    return ok and res == true
+end
+
+local function isSamThreatUnit(unit)
+    if not alive(unit) then return false end
+    local ok, typeName = pcall(function() return unit:getTypeName() end)
+    if not ok or not typeName or typeName == "" then return false end
+    if isExcludedType(typeName) then return false end
+    for _, e in ipairs(EWJam.samDifficulty) do
+        if containsIgnoreCase(typeName, e.match) then return true end
+    end
+    for _, attr in ipairs({ "SAM SR", "SAM TR", "EWR", "Armed ships", "Cruisers", "Destroyers", "Frigates", "Corvettes" }) do
+        if unitHasAttr(unit, attr) then return true end
+    end
+    if unitHasAttr(unit, "SAM LL") or unitHasAttr(unit, "SAM related") or unitHasAttr(unit, "Air Defence") then
+        if unitHasRadarSensor(unit) then return true end
+    end
+    if unitHasRadarSensor(unit) then return true end
+    return isSamThreatType(typeName)
+end
+EWJam.isSamThreatType = isSamThreatType
+EWJam.isSamThreatUnit = isSamThreatUnit
+EWJam.samMultiplier   = samMultiplier
+EWJam.isShoradType    = isShoradType
+
 local function enemyOf(side)
     if side == coalition.side.BLUE then return coalition.side.RED end
     if side == coalition.side.RED  then return coalition.side.BLUE end
@@ -608,22 +789,55 @@ local function jammerPodFor(groupName, typeName)
     return nil
 end
 
-EWJam.podByUnit = {}
+EWJam.podByUnit       = {}
+EWJam.registeredUnits = {}   -- [unitName] = { canDefensive = bool, canOffensive = bool, pod = str }
+
+local jammerCache, lastJammerScan = {}, -99999
+
+function EWJam.registerUnit(unitName, opts)
+    if not unitName or unitName == "" then return end
+    opts = opts or {}
+    local rec = EWJam.registeredUnits[unitName] or {
+        canDefensive = false,
+        canOffensive = false,
+        pod = "SPJ",
+    }
+    if opts.canDefensive ~= nil then rec.canDefensive = (opts.canDefensive == true) end
+    if opts.canOffensive ~= nil then rec.canOffensive = (opts.canOffensive == true) end
+    if opts.pod ~= nil then rec.pod = higherPod(rec.pod, opts.pod) end
+    EWJam.registeredUnits[unitName] = rec
+    lastJammerScan = -99999
+end
 
 local function scanForJammerUnits()
-    local found, seen = {}, {}
+    local found, byName = {}, {}
 
     local cats = { Group.Category.AIRPLANE }
     if S.scanHelicopters then cats[#cats + 1] = Group.Category.HELICOPTER end
 
-    local function addUnit(u, pod)
-        if alive(u) and u:getLife() > 0 and not seen[u:getName()] then
-            seen[u:getName()] = true
-            pod = pod or S.defaultPod
-            EWJam.podByUnit[u:getName()] = pod
-            found[#found + 1] = { unit = u, pod = pod,
-                                  isPlayer = (u:getPlayerName() ~= nil) }
+    local function addUnit(u, pod, canDef, canOff)
+        if not alive(u) or u:getLife() <= 0 then return end
+        local uName = u:getName()
+        local existing = byName[uName]
+        if existing then
+            existing.pod = higherPod(existing.pod, pod)
+            existing.canDefensive = existing.canDefensive or (canDef == true)
+            existing.canOffensive = existing.canOffensive or (canOff == true)
+            EWJam.podByUnit[uName] = existing.pod
+            return
         end
+        pod = pod or S.defaultPod
+        EWJam.podByUnit[uName] = pod
+        local okp, pn = pcall(function() return u:getPlayerName() end)
+        local entry = {
+            unit         = u,
+            pod          = pod,
+            canDefensive = (canDef == true),
+            canOffensive = (canOff == true),
+            isPlayer     = (okp and pn ~= nil) or false,
+        }
+        byName[uName] = entry
+        found[#found + 1] = entry
     end
 
     for _, side in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
@@ -634,7 +848,7 @@ local function scanForJammerUnits()
                     for _, u in ipairs(grp:getUnits() or {}) do
                         if alive(u) then
                             local pod = jammerPodFor(gName, u:getTypeName())
-                            if pod then addUnit(u, pod) end
+                            if pod then addUnit(u, pod, true, true) end
                         end
                     end
                 end
@@ -647,14 +861,22 @@ local function scanForJammerUnits()
         local grp = Group.getByName(gName)
         if alive(grp) then
             local pod = jammerPodFor(gName, nil) or S.defaultPod
-            for _, u in ipairs(grp:getUnits() or {}) do addUnit(u, pod) end
+            for _, u in ipairs(grp:getUnits() or {}) do addUnit(u, pod, true, true) end
+        end
+    end
+
+    -- dynamic per-unit registry (Retribution ewrj_config.lua shim)
+    for uName, rec in pairs(EWJam.registeredUnits) do
+        if rec.canDefensive or rec.canOffensive then
+            local u = Unit.getByName(uName)
+            if alive(u) then
+                addUnit(u, rec.pod or "SPJ", rec.canDefensive, rec.canOffensive)
+            end
         end
     end
 
     return found
 end
-
-local jammerCache, lastJammerScan = {}, -99999
 
 local function getJammers(now)
     if now - lastJammerScan >= S.jammerRescanInterval then
@@ -670,12 +892,13 @@ end
 
 -- ============ SAM CACHE (used by point defence) ============
 -- Refreshed on the offensive tick; the fast loop reads it (performance)
-EWJam.samCache = {}   -- [side] = { {unit=, group=}, ... }
+EWJam.samCache        = {}   -- [side] = { {unit=, group=}, ... }
+EWJam.samGroupsBySide = {}   -- [side] = { [groupName] = { group=, side=, units={...} } }
 
 local lastSamScan = -99999
 
 local function refreshSamCache(now, force)
-    if not force and now and (now - lastSamScan) < (S.samRescanInterval or 10) then
+    if not force and now and (now - lastSamScan) < (S.samRescanInterval or 60) then
         return
     end
     lastSamScan = now or 0
@@ -683,21 +906,36 @@ local function refreshSamCache(now, force)
     if S.includeShips then cats[#cats + 1] = Group.Category.SHIP end
 
     for _, side in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
-        local list = {}
+        local list, byGroup = {}, {}
         for _, cat in ipairs(cats) do
             for _, grp in ipairs(coalition.getGroups(side, cat) or {}) do
                 if alive(grp) then
+                    local gName = grp:getName()
                     for _, u in ipairs(grp:getUnits() or {}) do
-                        if alive(u) and u:getLife() > 0 and isSamThreatType(u:getTypeName()) then
-                            list[#list + 1] = { unit = u, group = grp }
+                        if alive(u) and u:getLife() > 0 and isSamThreatUnit(u) then
+                            local tn = u:getTypeName()
+                            list[#list + 1] = { unit = u, group = grp, groupName = gName, typeName = tn }
+                            local rec = byGroup[gName]
+                            if not rec then
+                                rec = { group = grp, side = side, units = {} }
+                                byGroup[gName] = rec
+                            end
+                            rec.units[#rec.units + 1] = {
+                                unit       = u,
+                                typeName   = tn,
+                                isShorad   = isShoradType(tn),
+                                multiplier = samMultiplier(tn),
+                            }
                         end
                     end
                 end
             end
         end
         EWJam.samCache[side] = list
+        EWJam.samGroupsBySide[side] = byGroup
     end
 end
+EWJam.refreshSamCache = refreshSamCache
 
 -- ============ ENEMY RADIO JAMMER (GPS + ECM) ============
 -- The effect is a DOME: power = 1 - (d/R)^falloff over 3D distance, 0..1.
@@ -717,6 +955,10 @@ local function looksLikeRadioJammer(_, groupName)
 end
 
 local function refreshEnemyJammerCache()
+    if not S.enemyJammerEnabled then
+        EWJam.enemyJammerCache = {}
+        return
+    end
     local list = {}
     for _, side in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
         for _, grp in ipairs(coalition.getGroups(side, Group.Category.GROUND) or {}) do
@@ -734,6 +976,7 @@ local function refreshEnemyJammerCache()
 end
 
 local function ensureJammerCache(now)
+    if not S.enemyJammerEnabled then return end
     if now - lastJammerUnitScan >= S.jammerRescanInterval then
         refreshEnemyJammerCache()
         lastJammerUnitScan = now
@@ -829,7 +1072,7 @@ end
 -- Disabling AI ECM applies ONLY to jammer groups (Growler / EWJAM_).
 -- Ordinary AI aircraft, air defences and so on are unaffected.
 local function updateAiEcm()
-    if not (S.ecmDegradeEnabled and S.ecmDisableAiEcm) then return end
+    if not (S.enemyJammerEnabled and S.ecmDegradeEnabled and S.ecmDisableAiEcm) then return end
     local affected = {}
 
     for _, e in ipairs(jammerCache) do
@@ -955,6 +1198,7 @@ end
 local playerListCache, lastPlayerScan = nil, -99999
 
 local function runPlayerNotifyTick(now)
+    if not S.ecmStatusHud and not (S.ecmWarnPlayer and S.enemyJammerEnabled) then return end
     ensureJammerCache(now)
     if not playerListCache or now - lastPlayerScan >= S.jammerRescanInterval then
         playerListCache = nil
@@ -1024,7 +1268,22 @@ local function isMaldWeapon(weapon)
     return false
 end
 
+local function isForcedOffensiveMunition(weapon)
+    local names = {}
+    local okt, tn = pcall(function() return weapon:getTypeName() end)
+    if okt and tn then names[#names + 1] = tn end
+    local okd, desc = pcall(function() return weapon:getDesc() end)
+    if okd and desc and desc.displayName then names[#names + 1] = desc.displayName end
+    for _, n in ipairs(names) do
+        for _, pat in ipairs(S.offensiveMunitionPatterns or {}) do
+            if containsIgnoreCase(n, pat) then return true end
+        end
+    end
+    return false
+end
+
 local function isOffensiveMunition(weapon)
+    if isForcedOffensiveMunition(weapon) then return true end
     local ok, desc = pcall(function() return weapon:getDesc() end)
     if not ok or not desc then return false end
 
@@ -1051,9 +1310,69 @@ local function isOffensiveMunition(weapon)
     return false
 end
 
+local suppressedGroups = {}   -- [groupName] = true
+
+local function pruneDeadFromSamCache(deadObj)
+    if not deadObj then return end
+    local okc, side = pcall(function() return deadObj:getCoalition() end)
+    local okn, deadName = pcall(function() return deadObj:getName() end)
+    local sides = (okc and side and { side }) or { coalition.side.BLUE, coalition.side.RED }
+    for _, s in ipairs(sides) do
+        local flat = EWJam.samCache[s]
+        if flat then
+            local kept = {}
+            for _, rec in ipairs(flat) do
+                local aliveUnit = alive(rec.unit) and rec.unit:getLife() > 0
+                local isDead = okn and deadName and rec.unit.getName and alive(rec.unit) and rec.unit:getName() == deadName
+                if aliveUnit and not isDead then
+                    kept[#kept + 1] = rec
+                end
+            end
+            EWJam.samCache[s] = kept
+        end
+        local byGroup = EWJam.samGroupsBySide[s]
+        if byGroup then
+            for gName, grec in pairs(byGroup) do
+                local kept = {}
+                for _, urec in ipairs(grec.units) do
+                    local aliveUnit = alive(urec.unit) and urec.unit:getLife() > 0
+                    local isDead = okn and deadName and urec.unit.getName and alive(urec.unit) and urec.unit:getName() == deadName
+                    if aliveUnit and not isDead then
+                        kept[#kept + 1] = urec
+                    end
+                end
+                if #kept == 0 then
+                    byGroup[gName] = nil
+                    if suppressedGroups[gName] then
+                        suppressedGroups[gName] = nil
+                        if _G.JammedLaunchers then _G.JammedLaunchers[gName] = nil end
+                    end
+                else
+                    grec.units = kept
+                end
+            end
+        end
+    end
+end
+
 local jamEventHandler = {}
 function jamEventHandler:onEvent(event)
-    if not event or event.id ~= world.event.S_EVENT_SHOT then return end
+    if not event then return end
+    if event.id == world.event.S_EVENT_DEAD then
+        pcall(pruneDeadFromSamCache, event.initiator)
+        return
+    elseif event.id == world.event.S_EVENT_BIRTH then
+        local init = event.initiator
+        if init and init.getName then
+            local okn, name = pcall(function() return init:getName() end)
+            if okn and name and EWJam.registeredUnits[name] then
+                lastJammerScan = -99999
+            end
+        end
+        return
+    elseif event.id ~= world.event.S_EVENT_SHOT then
+        return
+    end
     local w = event.weapon
     if not alive(w) then return end
 
@@ -1066,9 +1385,11 @@ function jamEventHandler:onEvent(event)
         if ok2 then shooterCoalition = c end
     end
 
+    local forcedOffensive = isForcedOffensiveMunition(w)
+
     -- 1) radar-guided missiles that could be coming at us (active + semi-active)
     local jammable = false
-    if desc and desc.guidance then
+    if not forcedOffensive and desc and desc.guidance then
         if desc.guidance == GUID_RDR_ACTIVE or desc.guidance == GUID_RDR_SEMI then
             jammable = true
         elseif desc.missileCategory == MCAT_SAM
@@ -1109,8 +1430,8 @@ function jamEventHandler:onEvent(event)
         }
     end
 
-    -- Log every shot's identity -- the quickest way to see a modded weapon's real type name
-    if S.debugToLog then
+    -- Log every shot's identity when debugToScreen or debugShotLog is enabled
+    if S.debugToLog and (S.debugToScreen or S.debugShotLog) then
         local okd, dd = pcall(function() return w:getDesc() end)
         local okt, tt = pcall(function() return w:getTypeName() end)
         log(string.format("SHOT: %s / %s", okt and tostring(tt) or "?",
@@ -1130,7 +1451,7 @@ function jamEventHandler:onEvent(event)
         EWJam.trackedHarms[#EWJam.trackedHarms + 1] = {
             weapon           = w,
             shooterCoalition = shooterCoalition,
-            isAntiRadar      = (desc and desc.guidance == GUID_RDR_PASS) or false,
+            isAntiRadar      = forcedOffensive or (desc and desc.guidance == GUID_RDR_PASS) or false,
             pdRolled         = false,
         }
     end
@@ -1331,7 +1652,7 @@ local function runDefensiveTick()
 
             for _, j in ipairs(jammers) do
                 local ju = j.unit
-                if alive(ju) then
+                if j.canDefensive ~= false and alive(ju) then
                     local jc = ju:getCoalition()
 
                     -- ONLY missiles from the opposing side. If the coalition is unknown, skip.
@@ -1359,9 +1680,12 @@ local function runDefensiveTick()
                                     (S.spoofChanceFar - S.spoofChanceClose) * ratio
                                 local mult = samMultiplier(e.shooterTypeName)
                                 local prof = podProfile(EWJam.podByUnit[ju:getName()])
+                                local sideBonus = (EWJam.packageBonusBySide and EWJam.packageBonusBySide[jc]) or 0
                                 chance = chance * mult * ecmFactorFor(ju) * sf
                                           * prof.chanceMult
-                                          * (1 + (EWJam.packageBonus or 0))
+                                          * (S.defensivePowerMultiplier or 1.0)
+                                          * (S.missileJamScale or 1.0)
+                                          * (1 + sideBonus)
                                 chance = math.max(0, math.min(1, chance))
 
                                 if math.random() < chance then
@@ -1417,6 +1741,7 @@ end
 
 -- ============ SAM POINT DEFENCE (fast loop, ONE roll per weapon) ============
 local function runPointDefenseTick()
+    if not S.pointDefenseEnabled then return end
     if #EWJam.trackedHarms == 0 then return end
     local pdSq = S.harmPointDefenseRadius * S.harmPointDefenseRadius
     for _, e in ipairs(EWJam.trackedHarms) do
@@ -1468,7 +1793,7 @@ local function runPointDefenseTick()
 end
 
 -- ============ OFFENSIVE JAMMING (group based) ============
-local suppressedGroups = {}   -- [groupName] = true
+-- suppressedGroups is declared above jamEventHandler so S_EVENT_DEAD can prune it.
 
 local function setGroupROE(grp, hold)
     if not alive(grp) then return false end
@@ -1512,57 +1837,56 @@ local function collectThreatGroups(jammerUnit, out)
     local prof = podProfile(EWJam.podByUnit[jammerUnit:getName()])
     local jp = jammerUnit:getPoint()
     local maxR = offensiveRadiusForAlt(jp.y or 0) * prof.rangeMult
-    local cats = { Group.Category.GROUND }
-    if S.includeShips then cats[#cats + 1] = Group.Category.SHIP end
+    local maxRSq = maxR * maxR
+    local cachedGroups = EWJam.samGroupsBySide[enemySide] or {}
 
-    for _, cat in ipairs(cats) do
-        for _, grp in ipairs(coalition.getGroups(enemySide, cat) or {}) do
-            if alive(grp) then
-                local nearestUnit, nearestSq, hardest
-                local allShorad = true
-                local maxRSq = maxR * maxR
-                for _, u in ipairs(grp:getUnits() or {}) do
-                    local tn = u:getTypeName()
-                    if alive(u) and u:getLife() > 0 and isSamThreatType(tn) then
-                        local dsq = dist3DSq(jp, u:getPoint())
-                        if dsq <= maxRSq then
-                            if not nearestSq or dsq < nearestSq then
-                                nearestUnit, nearestSq = u, dsq
-                            end
-                            local m = samMultiplier(tn)
-                            if not hardest or m < hardest then hardest = m end
-                            if not isShoradType(tn) then allShorad = false end
+    for gName, grec in pairs(cachedGroups) do
+        local grp = grec.group
+        if alive(grp) then
+            local nearestUnit, nearestSq, hardest
+            local allShorad = true
+            for _, urec in ipairs(grec.units) do
+                local u = urec.unit
+                if alive(u) and u:getLife() > 0 then
+                    local dsq = dist3DSq(jp, u:getPoint())
+                    if dsq <= maxRSq then
+                        if not nearestSq or dsq < nearestSq then
+                            nearestUnit, nearestSq = u, dsq
                         end
+                        local m = urec.multiplier
+                        if not hardest or m < hardest then hardest = m end
+                        if not urec.isShorad then allShorad = false end
                     end
                 end
+            end
 
-                -- LOS is only queried for the NEAREST unit (performance)
-                if nearestUnit and hasLOS(jammerUnit, nearestUnit) then
-                    local nearestDist = math.sqrt(nearestSq)
-                    local ratio  = nearestDist / maxR
-                    local chance = S.offensiveChanceClose +
-                        (S.offensiveChanceFar - S.offensiveChanceClose) * ratio
+            -- LOS is only queried for the NEAREST unit (performance)
+            if nearestUnit and hasLOS(jammerUnit, nearestUnit) then
+                local nearestDist = math.sqrt(nearestSq)
+                local ratio  = nearestDist / maxR
+                local chance = S.offensiveChanceClose +
+                    (S.offensiveChanceFar - S.offensiveChanceClose) * ratio
 
-                    -- MODERN SAM OFFSET: the pod closes part of the difficulty gap
-                    local m = hardest or 1.0
-                    if m < 1.0 and prof.modernComp > 0 then
-                        m = m + (1.0 - m) * prof.modernComp
-                    end
+                -- MODERN SAM OFFSET: the pod closes part of the difficulty gap
+                local m = hardest or 1.0
+                if m < 1.0 and prof.modernComp > 0 then
+                    m = m + (1.0 - m) * prof.modernComp
+                end
 
-                    chance = chance * m * ecmFactorFor(jammerUnit) * prof.chanceMult
-                    chance = math.max(0, math.min(1, chance))
+                chance = chance * m * ecmFactorFor(jammerUnit) * prof.chanceMult
+                    * (S.offensivePowerMultiplier or 1.0)
+                chance = math.max(0, math.min(1, chance))
 
-                    found = true
-                    local gName = grp:getName()
-                    if not out[gName] or chance > out[gName].chance then
-                        out[gName] = {
-                            group    = grp,
-                            side     = enemySide,
-                            distance = nearestDist,
-                            chance   = chance,
-                            isShorad = allShorad,
-                        }
-                    end
+                found = true
+                if not out[gName] or chance > out[gName].chance then
+                    out[gName] = {
+                        group        = grp,
+                        side         = enemySide,
+                        attackerSide = side,
+                        distance     = nearestDist,
+                        chance       = chance,
+                        isShorad     = allShorad,
+                    }
                 end
             end
         end
@@ -1661,7 +1985,7 @@ local function collectMaldThreats(out)
     -- the decoy is effectively on top of the site.
     -- Returns: the number of MALDs contributing suppression.
     local perGroup = {}
-    local force = 0
+    local forceBySide = { [coalition.side.BLUE] = 0, [coalition.side.RED] = 0 }
 
     for _, e in ipairs(EWJam.trackedMalds) do
         local w = e.weapon
@@ -1670,29 +1994,28 @@ local function collectMaldThreats(out)
             local list = enemySide and EWJam.samCache[enemySide] or nil
             if list then
                 local wp = w:getPoint()
-                do
-                    local seen = {}
-                    for _, sdef in ipairs(list) do
-                        if alive(sdef.unit) and sdef.unit:getLife() > 0 then
-                            local dsq = dist3DSq(wp, sdef.unit:getPoint())
-                            if dsq <= radSq then
-                                local d = math.sqrt(dsq)
-                                local gName = sdef.group:getName()
-                                local rec = perGroup[gName]
-                                if not rec then
-                                    rec = { group = sdef.group, side = enemySide,
-                                            prod = 1.0, dist = d, count = 0,
-                                            tn = sdef.unit:getTypeName() }
-                                    perGroup[gName] = rec
-                                end
-                                if d < rec.dist then
-                                    rec.dist, rec.tn = d, sdef.unit:getTypeName()
-                                end
-                                if not seen[gName] then
-                                    seen[gName] = true
-                                    rec.count = rec.count + 1
-                                    force = force + 1
-                                end
+                local seen = {}
+                for _, sdef in ipairs(list) do
+                    if alive(sdef.unit) and sdef.unit:getLife() > 0 then
+                        local dsq = dist3DSq(wp, sdef.unit:getPoint())
+                        if dsq <= radSq then
+                            local d = math.sqrt(dsq)
+                            local gName = sdef.groupName or sdef.group:getName()
+                            local tn = sdef.typeName or sdef.unit:getTypeName()
+                            local rec = perGroup[gName]
+                            if not rec then
+                                rec = { group = sdef.group, side = enemySide,
+                                        attackerSide = e.shooterCoalition,
+                                        dist = d, count = 0, tn = tn }
+                                perGroup[gName] = rec
+                            end
+                            if d < rec.dist then
+                                rec.dist, rec.tn = d, tn
+                            end
+                            if not seen[gName] then
+                                seen[gName] = true
+                                rec.count = rec.count + 1
+                                forceBySide[e.shooterCoalition] = (forceBySide[e.shooterCoalition] or 0) + 1
                             end
                         end
                     end
@@ -1704,27 +2027,31 @@ local function collectMaldThreats(out)
     for gName, rec in pairs(perGroup) do
         -- Every surviving MALD is at full strength: plain independent probability
         local p = math.max(0, math.min(0.99,
-            S.maldChance * samMultiplier(rec.tn)))
+            S.maldChance * samMultiplier(rec.tn) * (S.offensivePowerMultiplier or 1.0)))
         local chance = 1 - (1 - p) ^ rec.count
         chance = math.max(0, math.min(S.maldSwarmCap, chance))
         if chance > 0 and (not out[gName] or chance > out[gName].chance) then
             out[gName] = {
-                group    = rec.group,
-                side     = rec.side,
-                distance = rec.dist,
-                chance   = chance,
-                isShorad = isShoradType(rec.tn),
-                maldOnly = true,
+                group        = rec.group,
+                side         = rec.side,
+                attackerSide = rec.attackerSide,
+                distance     = rec.dist,
+                chance       = chance,
+                isShorad     = isShoradType(rec.tn),
+                maldOnly     = true,
             }
         end
     end
 
-    return force
+    return forceBySide
 end
 
--- ---- PACKAGE SUPERIORITY ----
+-- ---- PACKAGE SUPERIORITY (per coalition) ----
 -- Sum as many ladder steps as the excess, then clamp at the cap.
-EWJam.packageBonus = 0
+EWJam.packageBonusBySide = {
+    [coalition.side.BLUE] = 0,
+    [coalition.side.RED]  = 0,
+}
 
 local function computePackageBonus(excess, anySamSite)
     if not S.packageBonusEnabled or excess <= 0 then return 0 end
@@ -1747,15 +2074,16 @@ local function runOffensiveTick()
     local jammers = getJammers(now)
     local inRange = {}
 
-    local growlerCount = 0
+    local growlerCountBySide = {
+        [coalition.side.BLUE] = 0,
+        [coalition.side.RED]  = 0,
+    }
     for _, j in ipairs(jammers) do
-        if alive(j.unit) then
-            -- Each jammer first collects ITS OWN candidates, then writes the
-            -- highest-chance ones into the shared table, up to the pod's
-            -- simultaneous-target limit. maxTargets = 0 means no limit.
+        if j.canOffensive ~= false and alive(j.unit) then
+            local jSide = j.unit:getCoalition()
             local mine = {}
             if collectThreatGroups(j.unit, mine) then
-                growlerCount = growlerCount + 1
+                growlerCountBySide[jSide] = (growlerCountBySide[jSide] or 0) + 1
             end
 
             local prof = podProfile(EWJam.podByUnit[j.unit:getName()])
@@ -1780,44 +2108,61 @@ local function runOffensiveTick()
     end
 
     -- MALDs are added AFTER the Growlers and never lower an existing chance
-    local maldForce = collectMaldThreats(inRange)
+    local maldForceBySide = collectMaldThreats(inRange)
+    if type(maldForceBySide) ~= "table" then maldForceBySide = {} end
 
-    -- PACKAGE SUPERIORITY: EW aircraft in range versus target sites in range
-    local samCount, shoradW, rawCount, anySamSite = 0, 0, 0, false
-    for _, d in pairs(inRange) do
-        rawCount = rawCount + 1
-        if d.isShorad then
-            shoradW = shoradW + S.shoradSiteWeight
+    -- PACKAGE SUPERIORITY computed independently per attacking coalition
+    for _, attSide in ipairs({ coalition.side.BLUE, coalition.side.RED }) do
+        local samCount, shoradW, rawCount, anySamSite = 0, 0, 0, false
+        for _, d in pairs(inRange) do
+            if d.attackerSide == attSide then
+                rawCount = rawCount + 1
+                if d.isShorad then
+                    shoradW = shoradW + S.shoradSiteWeight
+                else
+                    samCount = samCount + 1
+                    anySamSite = true
+                end
+            end
+        end
+
+        local siteCount = 0
+        if rawCount > 0 then
+            siteCount = math.max(1,
+                math.floor(samCount + math.min(shoradW, S.shoradSiteCap)))
+        end
+
+        local prevBonus = EWJam.packageBonusBySide[attSide] or 0
+        local growlers = growlerCountBySide[attSide] or 0
+        local malds = maldForceBySide[attSide] or 0
+        local force = growlers + math.min(malds * S.maldGrowlerWeight, S.maldForceCap)
+        if siteCount > 0 then
+            EWJam.packageBonusBySide[attSide] = computePackageBonus(
+                math.floor(force) - siteCount, anySamSite)
         else
-            samCount = samCount + 1
-            anySamSite = true
+            EWJam.packageBonusBySide[attSide] = 0
+        end
+        if EWJam.packageBonusBySide[attSide] ~= prevBonus then
+            debugMsg(string.format("Package superiority [%s]: %.1f force / %d weighted site(s) (%d SAM + %d SHORAD, %s) -> bonus +%.0f%%",
+                (attSide == coalition.side.BLUE) and "BLUE" or "RED",
+                force, siteCount, samCount, rawCount - samCount,
+                anySamSite and "SAM ladder" or "SHORAD ladder",
+                EWJam.packageBonusBySide[attSide] * 100), 8)
         end
     end
-    -- the SHORAD contribution is capped; with any threat in range the count is at least 1
-    local siteCount = 0
-    if rawCount > 0 then
-        siteCount = math.max(1,
-            math.floor(samCount + math.min(shoradW, S.shoradSiteCap)))
+
+    if S.useSkynetIntegration then
+        -- Skynet Safe Mode: do not write ROE or _G.JammedLaunchers
+        if _G.JammedLaunchers then
+            for gName in pairs(suppressedGroups) do
+                _G.JammedLaunchers[gName] = nil
+                suppressedGroups[gName] = nil
+            end
+        end
+        return
     end
 
-    local prevBonus = EWJam.packageBonus
-    if siteCount > 0 then
-        -- MALDs are worth half a Growler each
-        local force = growlerCount +
-            math.min(maldForce * S.maldGrowlerWeight, S.maldForceCap)
-        EWJam.packageBonus = computePackageBonus(
-            math.floor(force) - siteCount, anySamSite)
-    else
-        EWJam.packageBonus = 0
-    end
-    if EWJam.packageBonus ~= prevBonus then
-        debugMsg(string.format("Package superiority: %.1f force / %d weighted site(s) (%d SAM + %d SHORAD, %s) -> bonus +%.0f%%",
-            growlerCount + math.min(maldForce * S.maldGrowlerWeight, S.maldForceCap),
-            siteCount, samCount, rawCount - samCount,
-            anySamSite and "SAM ladder" or "SHORAD ladder",
-            EWJam.packageBonus * 100), 8)
-    end
-
+    local untilT = now + (S.checkInterval or 5) + 2
     for gName, d in pairs(inRange) do
         local chance = d.chance
 
@@ -1830,49 +2175,58 @@ local function runOffensiveTick()
             chance = math.max(0, math.min(1, chance * hm))
         end
 
-        chance = chance * (1 + EWJam.packageBonus)
+        local sideBonus = (d.attackerSide and EWJam.packageBonusBySide[d.attackerSide]) or 0
+        chance = chance * (1 + sideBonus)
         -- Decoy-only suppression cannot exceed maldSwarmCap: a swarm can
         -- saturate a site but never silence it completely on its own.
         if d.maldOnly then chance = math.min(chance, S.maldSwarmCap) end
         chance = math.max(0, math.min(1, chance))
 
-        if not S.useSkynetIntegration then
-            if math.random() < chance then
-                if not suppressedGroups[gName] then
-                    if setGroupROE(d.group, true) then
-                        suppressedGroups[gName] = true
-                        debugMsg(string.format("%s (%.1f nm) jammed -> WEAPON HOLD (%.0f%%)",
-                            gName, d.distance / 1852, chance * 100), 5)
-                    end
+        if math.random() < chance then
+            if not suppressedGroups[gName] then
+                if setGroupROE(d.group, true) then
+                    suppressedGroups[gName] = true
+                    _G.JammedLaunchers[gName] = { untilT = untilT, by = "SomonEW" }
+                    debugMsg(string.format("%s (%.1f nm) jammed -> WEAPON HOLD (%.0f%%)",
+                        gName, d.distance / 1852, chance * 100), 5)
                 end
             else
-                if suppressedGroups[gName] then
-                    if setGroupROE(d.group, false) then
-                        suppressedGroups[gName] = nil
-                        debugMsg(string.format("%s (%.1f nm) jam broken -> OPEN FIRE (%.0f%% failed)",
-                            gName, d.distance / 1852, chance * 100), 5)
-                    end
+                -- Refresh handshake lease while suppression remains active
+                _G.JammedLaunchers[gName] = { untilT = untilT, by = "SomonEW" }
+            end
+        else
+            if suppressedGroups[gName] then
+                if setGroupROE(d.group, false) then
+                    suppressedGroups[gName] = nil
+                    _G.JammedLaunchers[gName] = nil
+                    debugMsg(string.format("%s (%.1f nm) jam broken -> OPEN FIRE (%.0f%% failed)",
+                        gName, d.distance / 1852, chance * 100), 5)
                 end
             end
         end
     end
 
     -- RELEASE groups that fell out of range or lost their jammer
-    if not S.useSkynetIntegration then
-        local toRelease = {}
-        for gName in pairs(suppressedGroups) do
-            if not inRange[gName] then toRelease[#toRelease + 1] = gName end
+    local toRelease = {}
+    for gName in pairs(suppressedGroups) do
+        if not inRange[gName] then toRelease[#toRelease + 1] = gName end
+    end
+    for _, gName in ipairs(toRelease) do
+        local grp = Group.getByName(gName)
+        if alive(grp) then
+            setGroupROE(grp, false)
+            debugMsg(gName .. " out of jamming -> OPEN FIRE", 5)
         end
-        for _, gName in ipairs(toRelease) do
-            local grp = Group.getByName(gName)
-            if alive(grp) then
-                setGroupROE(grp, false)
-                debugMsg(gName .. " out of jamming -> OPEN FIRE", 5)
-            end
-            suppressedGroups[gName] = nil
-        end
+        suppressedGroups[gName] = nil
+        _G.JammedLaunchers[gName] = nil
     end
 end
+EWJam.runOffensiveTick = runOffensiveTick
+EWJam.runDefensiveTick = runDefensiveTick
+EWJam.collectThreatGroups = collectThreatGroups
+EWJam.isOffensiveMunition = isOffensiveMunition
+EWJam.isForcedOffensiveMunition = isForcedOffensiveMunition
+EWJam.eventHandler = jamEventHandler
 
 -- ============ LOOPS (never stop, even on error) ============
 local function offensiveLoop(_, t)
