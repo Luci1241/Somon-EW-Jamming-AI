@@ -1286,7 +1286,7 @@ end
 -- (not HARM-specific: Maverick / JSOW / Kh-series / guided rockets and bombs)
 -- Surface-to-air missiles are excluded up front.
 local function isMaldWeapon(weapon)
-    if not S.maldEnabled then return false end
+    if not weapon then return false end
     local names = {}
     local okt, tn = pcall(function() return weapon:getTypeName() end)
     if okt and tn then names[#names + 1] = tn end
@@ -1471,7 +1471,7 @@ function jamEventHandler:onEvent(event)
     end
 
     -- 1c) MALD: track as a roving mini jammer
-    if isMaldWeapon(w) then
+    if S.maldEnabled and isMaldWeapon(w) then
         EWJam.trackedMalds[#EWJam.trackedMalds + 1] = {
             weapon = w, shooterCoalition = shooterCoalition,
             born = timer.getTime(),
@@ -1508,8 +1508,14 @@ local function safeGetLife(obj)
     return 0
 end
 
+local lastMaldEnvelopeCheck = -99999
+
 -- Drop dead munitions from the lists (runs with or without a jammer -> no leak)
-local function pruneTrackedLists()
+-- checkEnvelope defaults to true so direct calls perform full culling; fastLoop
+-- throttles envelope checks to S.checkInterval (5 s) to keep E-core API cost low.
+local function pruneTrackedLists(checkEnvelope)
+    if checkEnvelope == nil then checkEnvelope = true end
+
     local m = {}
     for _, e in ipairs(EWJam.trackedMissiles) do
         if alive(e.weapon) then m[#m + 1] = e end
@@ -1534,33 +1540,43 @@ local function pruneTrackedLists()
     local cullRad = S.maldEnvelopeCullRadius or 0
     local cullRadSq = cullRad * cullRad
     local graceAge = (S.maldEnvelopeGraceAge ~= nil) and S.maldEnvelopeGraceAge or 300
+    local samPointsBySide = nil
     for _, e in ipairs(EWJam.trackedMalds) do
         if e and alive(e.weapon) then
             local age = (e.born ~= nil) and (nowT - e.born) or nil
             local tooOld = (maxAge > 0) and age and (age > maxAge)
             local outOfEnvelope = false
-            if not tooOld and cullRad > 0 and age and (age > graceAge) and e.shooterCoalition ~= nil then
+            if checkEnvelope and not tooOld and cullRad > 0 and age and (age > graceAge) and e.shooterCoalition ~= nil then
                 local enemySide = enemyOf(e.shooterCoalition)
-                local samList = enemySide and EWJam.samCache[enemySide] or nil
-                if samList and #samList > 0 then
-                    local wp = safeGetPoint(e.weapon)
-                    if wp then
-                        local checkedLiveSam = false
-                        local inEnvelope = false
-                        for _, sd in ipairs(samList) do
-                            if sd and alive(sd.unit) and safeGetLife(sd.unit) > 0 then
-                                local sp = safeGetPoint(sd.unit)
-                                if sp then
-                                    checkedLiveSam = true
-                                    if dist3DSq(wp, sp) <= cullRadSq then
-                                        inEnvelope = true
-                                        break
-                                    end
+                if enemySide ~= nil then
+                    if not samPointsBySide then samPointsBySide = {} end
+                    local pts = samPointsBySide[enemySide]
+                    if pts == nil then
+                        pts = {}
+                        local samList = EWJam.samCache[enemySide]
+                        if samList and #samList > 0 then
+                            for _, sd in ipairs(samList) do
+                                if sd and alive(sd.unit) and safeGetLife(sd.unit) > 0 then
+                                    local sp = safeGetPoint(sd.unit)
+                                    if sp then pts[#pts + 1] = sp end
                                 end
                             end
                         end
-                        if checkedLiveSam and not inEnvelope then
-                            outOfEnvelope = true
+                        samPointsBySide[enemySide] = pts
+                    end
+                    if #pts > 0 then
+                        local wp = safeGetPoint(e.weapon)
+                        if wp then
+                            local inEnvelope = false
+                            for _, sp in ipairs(pts) do
+                                if dist3DSq(wp, sp) <= cullRadSq then
+                                    inEnvelope = true
+                                    break
+                                end
+                            end
+                            if not inEnvelope then
+                                outOfEnvelope = true
+                            end
                         end
                     end
                 end
@@ -2375,8 +2391,12 @@ end
 
 local function fastLoop(_, t)
     local ok, err = pcall(function()
-        ensureJammerCache(t)
-        pruneTrackedLists()
+        local nowT = t or timer.getTime()
+        ensureJammerCache(nowT)
+        local envelopeInterval = S.checkInterval or 5
+        local doEnvelope = (nowT - lastMaldEnvelopeCheck) >= envelopeInterval
+        if doEnvelope then lastMaldEnvelopeCheck = nowT end
+        pruneTrackedLists(doEnvelope)
         runMaldCounterTick()
         runGpsJamTick()
         runPointDefenseTick()
